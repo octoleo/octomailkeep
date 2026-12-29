@@ -10,12 +10,25 @@ use rustic_core::{
     jiff::{Span, ZonedDateTime},
     repofile::SnapshotFile,
 };
+use serde::{Deserialize, Serialize};
 use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt, chown},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
 
 const LABEL: &str = "octomailkeep";
+
+// Rustic synthesizes the source directories and stores real metadata for
+// their descendants. Preserve the original roots in the encrypted snapshot.
+#[derive(Serialize, Deserialize, PartialEq)]
+struct SourceRoot {
+    path: PathBuf,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
 
 pub struct Engine<'a> {
     repo: Repository<()>,
@@ -75,6 +88,11 @@ impl<'a> Engine<'a> {
         Ok(repo)
     }
 
+    pub fn ensure_access(&self) -> Result<()> {
+        self.open()?;
+        Ok(())
+    }
+
     fn owns(&self, snapshot: &SnapshotFile) -> bool {
         snapshot.hostname == self.instance && snapshot.label == LABEL
     }
@@ -106,25 +124,31 @@ impl<'a> Engine<'a> {
 
     pub fn backup(&self, paths: &[PathBuf]) -> Result<String> {
         ensure!(!paths.is_empty(), "No backup sources");
+        let mut roots = Vec::new();
         for path in paths {
+            let meta = path.symlink_metadata()?;
             ensure!(
-                path.is_absolute() && path.is_dir() && path.canonicalize()? == *path,
+                path.is_absolute() && meta.is_dir() && path.canonicalize()? == *path,
                 "Expected a real absolute source directory: {}",
                 path.display()
             );
+            roots.push(SourceRoot {
+                path: path.clone(),
+                uid: meta.uid(),
+                gid: meta.gid(),
+                mode: meta.mode() & 0o7777,
+            });
         }
         let source = PathList::from_iter(paths).sanitize()?;
-        let mut options = SnapshotOptions::default()
+        // Rustic sorts paths. Store the original order to identify Mailcow roles.
+        let options = SnapshotOptions::default()
             .host(self.instance.to_owned())
-            .label(LABEL.to_owned());
-        if self.docker {
-            // Rustic sorts paths. Record their roles in encrypted snapshot metadata.
-            ensure!(
-                paths.len() == 3 && source.len() == 3,
-                "Expected three distinct Mailcow sources"
-            );
-            options.description = Some(serde_json::to_string(paths)?);
-        }
+            .label(LABEL.to_owned())
+            .description(serde_json::to_string(&roots)?);
+        ensure!(
+            source.len() == paths.len() && (!self.docker || paths.len() == 3),
+            "Expected distinct backup roots"
+        );
         let repo = self.open()?.to_indexed_ids()?;
         let snapshot = repo.backup(
             &BackupOptions::default().no_scan(true),
@@ -144,12 +168,10 @@ impl<'a> Engine<'a> {
             self.owns(&saved) && complete(&saved),
             "Saved snapshot incomplete"
         );
-        if self.docker {
-            ensure!(
-                snapshot_paths(&saved, true)? == paths,
-                "Mailcow source map changed"
-            );
-        }
+        ensure!(
+            snapshot_roots(&saved, self.docker)? == roots,
+            "Backup source map changed"
+        );
         for path in paths {
             let node = repo.node_from_path(saved.tree, path)?;
             ensure!(
@@ -217,13 +239,19 @@ impl<'a> Engine<'a> {
 
     pub fn resolve(&self, id: &str) -> Result<(String, Vec<PathBuf>)> {
         let snap = self.snapshot(&self.open()?, id)?;
-        let paths = snapshot_paths(&snap, self.docker)?;
+        let roots = snapshot_roots(&snap, self.docker)?;
+        let paths = if roots.is_empty() {
+            snap.paths.iter().map(PathBuf::from).collect()
+        } else {
+            roots.into_iter().map(|r| r.path).collect()
+        };
         Ok((snap.id.to_hex().to_string(), paths))
     }
 
     pub fn restore(&self, id: &str, source: Option<&Path>, dest: &Path) -> Result<()> {
         let repo = self.open()?;
         let snap = self.snapshot(&repo, id)?;
+        let roots = snapshot_roots(&snap, self.docker)?;
         let repo = repo.to_indexed()?;
         let node = repo.node_from_path(snap.tree, source.unwrap_or(Path::new("")))?;
         ensure!(node.is_dir(), "Expected a directory to restore");
@@ -233,6 +261,19 @@ impl<'a> Engine<'a> {
         let nodes = repo.ls(&node, &LsOptions::default())?;
         let plan = repo.prepare_restore(&options, nodes.clone(), &target, false)?;
         repo.restore(plan, &options, nodes, &target)?;
+        for root in roots {
+            let path = match source {
+                Some(src) if root.path != src => continue,
+                Some(_) => dest.to_owned(),
+                None => dest.join(root.path.strip_prefix("/")?),
+            };
+            ensure!(
+                path.canonicalize()? == path && path.is_dir(),
+                "Unexpected restored source path"
+            );
+            chown(&path, Some(root.uid), Some(root.gid))?;
+            fs::set_permissions(path, fs::Permissions::from_mode(root.mode & 0o7777))?;
+        }
         Ok(())
     }
 }
@@ -243,26 +284,25 @@ fn complete(snap: &SnapshotFile) -> bool {
         .is_some_and(|s| s.error_count == 0 && s.total_files_processed > 0)
 }
 
-fn snapshot_paths(snap: &SnapshotFile, docker: bool) -> Result<Vec<PathBuf>> {
-    let actual: Vec<PathBuf> = snap.paths.iter().map(PathBuf::from).collect();
-    // Version 0.1.0 used a single virtual /source mount.
-    if !docker || actual == [Path::new("/source")] {
-        return Ok(actual);
-    }
-    let roles: Vec<PathBuf> = serde_json::from_str(
-        snap.description
-            .as_deref()
-            .context("Missing Mailcow source map")?,
-    )?;
-    let mut sorted = roles.clone();
-    sorted.sort();
-    let mut expected = actual;
-    expected.sort();
+fn snapshot_roots(snap: &SnapshotFile, docker: bool) -> Result<Vec<SourceRoot>> {
+    let mut actual: Vec<_> = snap.paths.iter().map(Path::new).collect();
+    let Some(description) = &snap.description else {
+        // Version 0.1.0 used a single virtual /source mount in Docker mode.
+        ensure!(
+            !docker || actual == [Path::new("/source")],
+            "Missing Mailcow source map"
+        );
+        return Ok(Vec::new());
+    };
+    let roots: Vec<SourceRoot> = serde_json::from_str(description)?;
+    let mut recorded: Vec<_> = roots.iter().map(|r| r.path.as_path()).collect();
+    recorded.sort();
+    actual.sort();
     ensure!(
-        roles.len() == 3 && sorted == expected,
-        "Invalid Mailcow source map"
+        !recorded.is_empty() && recorded == actual && (!docker || roots.len() == 3),
+        "Invalid backup source map"
     );
-    Ok(roles)
+    Ok(roots)
 }
 
 impl Drop for Engine<'_> {
@@ -282,7 +322,6 @@ impl Drop for Engine<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[test]
     fn local_round_trip_and_scoped_retention() -> Result<()> {
@@ -305,10 +344,20 @@ mod tests {
             fs::create_dir(path)?;
             fs::write(path.join("file"), path.as_os_str().as_encoded_bytes())?;
         }
+        fs::set_permissions(&paths[1], fs::Permissions::from_mode(0o710))?;
+        fs::set_permissions(paths[1].join("file"), fs::Permissions::from_mode(0o640))?;
         let id = engine.backup(&paths)?;
         assert_eq!(id.len(), 64);
         assert_eq!(engine.resolve("latest")?, (id.clone(), paths.to_vec()));
         engine.restore(&id[..8], Some(&paths[1]), &base.join("restored"))?;
+        assert_eq!(fs::metadata(base.join("restored"))?.mode() & 0o777, 0o710);
+        assert_eq!(
+            fs::metadata(base.join("restored/file"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
         assert_eq!(
             fs::read(base.join("restored/file"))?,
             fs::read(paths[1].join("file"))?
@@ -320,7 +369,7 @@ mod tests {
         older.time = original.time.clone() - Span::new().days(8);
         older.paths = "/source".parse()?;
         older.description = None;
-        assert_eq!(snapshot_paths(&older, true)?, [Path::new("/source")]);
+        assert!(snapshot_roots(&older, true)?.is_empty());
         let mut foreign = older.clone();
         foreign.hostname = "unrelated".into();
         let mut recent = older.clone();
@@ -332,8 +381,8 @@ mod tests {
         engine.check(true)?;
 
         let mut broken = original;
-        broken.description = Some(r#"["/project","/mail","/other"]"#.into());
-        assert!(snapshot_paths(&broken, true).is_err());
+        broken.paths = "/project,/mail,/other".parse()?;
+        assert!(snapshot_roots(&broken, true).is_err());
         broken.summary.as_mut().unwrap().error_count = 1;
         assert!(!complete(&broken));
         Ok(())

@@ -126,8 +126,9 @@ fn enable(c: &Config) -> Result<()> {
     Ok(())
 }
 
-fn backup(c: &Config, engine: &Engine<'_>) -> Result<()> {
+fn backup(c: &Config, engine: &Engine<'_>) -> Result<String> {
     let mail = sources::check(c)?;
+    engine.ensure_access()?;
     let state = Path::new(STATE);
     let work = state.join("work");
     let failed = state.join("failed");
@@ -144,9 +145,11 @@ fn backup(c: &Config, engine: &Engine<'_>) -> Result<()> {
     let mut paths = vec![PathBuf::from(&c.project), mail, exports];
     if c.mode == "native" {
         paths.push(PathBuf::from(&c.keys_dir));
+        // The key directory may already be inside a supplied configuration root.
+        paths.sort();
+        paths.dedup_by(|child, parent| child.starts_with(parent));
     }
     let id = engine.backup(&paths)?;
-    println!("Verified snapshot {id}");
     fs::write(
         state.join("last-snapshot"),
         format!("{} {id}\n", Local::now().to_rfc3339()),
@@ -160,7 +163,7 @@ fn backup(c: &Config, engine: &Engine<'_>) -> Result<()> {
         engine.check(false)?;
     }
     fs::write(state.join("last-success"), Local::now().to_rfc3339())?;
-    Ok(())
+    Ok(id)
 }
 
 fn run(action: Action) -> Result<()> {
@@ -219,10 +222,16 @@ fn run(action: Action) -> Result<()> {
         Action::Verify => engine.check(true),
         Action::Enable => {
             sources::check(&c)?;
-            engine.snapshots()?;
+            engine.ensure_access()?;
             enable(&c)
         }
-        Action::Backup | Action::Cron => backup(&c, &engine),
+        Action::Backup | Action::Cron => {
+            let id = backup(&c, &engine)?;
+            if matches!(action, Action::Backup) {
+                println!("Verified snapshot {id}");
+            }
+            Ok(())
+        }
         Action::Restore { id, destination } => restore::run(&c, &engine, &id, &destination, false),
         Action::Redeploy { id, destination } => restore::run(&c, &engine, &id, &destination, true),
         _ => unreachable!(),

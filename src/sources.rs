@@ -29,9 +29,11 @@ fn has_payload(dir: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn docker(project: &Path, args: &[&str]) -> Result<String> {
+pub fn docker(project: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("docker")
         .current_dir(project)
+        .env_remove("COMPOSE_PROJECT_NAME")
+        .env_remove("COMPOSE_FILE")
         .args(args)
         .output()?;
     ensure!(
@@ -43,9 +45,12 @@ fn docker(project: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
-fn mailcow_dir(project: &Path) -> Result<PathBuf> {
-    for file in [HELPER, "mailcow.conf", ".env", "docker-compose.yml"] {
-        ensure!(project.join(file).is_file(), "Missing Mailcow file {file}");
+pub fn require_local(project: &Path) -> Result<()> {
+    if let Ok(host) = std::env::var("DOCKER_HOST") {
+        ensure!(
+            host.starts_with("unix:///"),
+            "Expected a local Docker socket"
+        );
     }
     let host = docker(
         project,
@@ -55,6 +60,14 @@ fn mailcow_dir(project: &Path) -> Result<PathBuf> {
         host.starts_with("unix:///"),
         "Mailcow needs a local Docker daemon"
     );
+    Ok(())
+}
+
+fn mailcow_dir(project: &Path) -> Result<PathBuf> {
+    for file in [HELPER, "mailcow.conf", ".env", "docker-compose.yml"] {
+        ensure!(project.join(file).is_file(), "Missing Mailcow file {file}");
+    }
+    require_local(project)?;
     let service = |name: &str| -> Result<String> {
         let id = docker(project, &["compose", "ps", "-q", name])?;
         ensure!(id.lines().count() == 1, "Expected one running {name}");

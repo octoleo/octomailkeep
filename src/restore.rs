@@ -1,5 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Restore into new paths only. Never start or stop the mail services.
-use crate::{ETC, STATE, config::Config, engine::Engine, sources};
+use crate::{
+    ETC, STATE,
+    config::Config,
+    engine::Engine,
+    sources::{self, docker},
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
@@ -37,21 +43,6 @@ fn new_directory(c: &Config, dest: &Path) -> Result<()> {
     }
     fs::DirBuilder::new().mode(0o700).create(dest)?;
     Ok(())
-}
-
-fn docker(project: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("docker")
-        .current_dir(project)
-        .env_remove("COMPOSE_PROJECT_NAME")
-        .env_remove("COMPOSE_FILE")
-        .args(args)
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "docker {} failed during recovery",
-        args[0]
-    );
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 const VOLUMES: [(&str, &str, &str); 6] = [
@@ -109,14 +100,7 @@ fn empty_project(project: &Path) -> Result<String> {
                 .is_file(),
         "Unexpected Mailcow checkout"
     );
-    ensure!(
-        docker(
-            project,
-            &["context", "inspect", "-f", "{{.Endpoints.docker.Host}}"]
-        )?
-        .starts_with("unix:///"),
-        "Recovery needs a local Docker daemon"
-    );
+    sources::require_local(project)?;
     let model: Value = serde_json::from_str(&docker(
         project,
         &["compose", "config", "--format", "json"],
