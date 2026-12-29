@@ -62,7 +62,11 @@ jobs:
           cd /home/builder
           runuser -u builder -- tar -xzf /out/octomailkeep-*.tar.gz --strip-components=1
           runuser -u builder -- make arch
-          pacman -U --noconfirm dist/*.pkg.tar.zst
+          # The minimal Arch image normally skips man pages on extraction.
+          bsdtar -tf dist/*.pkg.tar.zst | grep -Fx usr/share/man/man1/octomailkeep.1.gz
+          pacman-conf NoExtract
+          sed '/^[[:space:]]*NoExtract[[:space:]]*=/d' /etc/pacman.conf > /tmp/install.conf
+          pacman --config /tmp/install.conf -U --noconfirm dist/*.pkg.tar.zst
           runuser -u builder -- octomailkeep --help
           runuser -u builder -- octomailkeep --version
           gzip -t /usr/share/man/man1/octomailkeep.1.gz
