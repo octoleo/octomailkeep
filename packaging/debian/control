@@ -1,13 +1,13 @@
 Package: octomailkeep
 Version: @VERSION@-1
-Architecture: all
+Architecture: @ARCH@
 Section: admin
 Priority: optional
 Maintainer: OctoLeo Maintainers <octoleo@users.noreply.github.com>
 Homepage: https://github.com/octoleo/octomailkeep
-Depends: bash (>= 5), jq, openssl, coreutils, util-linux, tar, zstd, grep, sed, gzip, hostname, findutils, diffutils, mawk | gawk
-Suggests: docker-compose-plugin | docker-compose-v2 | docker-compose, rustic (>= 0.12.1), systemd, cron
-Description: Back up Mailcow to S3-compatible storage with Rustic
- OctoMailKeep manages encrypted, deduplicated backups of Mailcow mail
- and application data. It supports RustFS and other S3-compatible stores.
- Configuration and scheduling are explicit administrator actions.
+Depends: libc6, libgcc-s1, ca-certificates
+Suggests: docker-compose-plugin | docker-compose-v2 | docker-compose, tar, zstd, systemd, cron
+Description: Encrypted backup and recovery for Mailcow and native mail stores
+ OctoMailKeep embeds Rustic for encrypted, deduplicated backups to S3-compatible
+ storage. The same executable can recover mail and application state on a new
+ host. Configuration and scheduling are explicit administrator actions.

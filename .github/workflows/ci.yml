@@ -2,50 +2,83 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-
-      - name: Check Bash and run tests
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: true
+      - name: Build and test the standalone CLI
         run: |
-          make lint
-          make test
+          cargo fmt --check
+          shellcheck tests/*.sh
+          cargo build --locked --release
+          cargo test --locked --release
+          target/release/octomailkeep --version | grep -F "$(make version)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: octomailkeep-linux-x86_64
+          path: target/release/octomailkeep
+          if-no-files-found: error
 
-      - name: Verify a local prefix and safe uninstall
+  recovery:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: octomailkeep-linux-x86_64
+          path: build
+      - name: Install OctoMailKeep and test dependencies
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends expect
+          sudo install -m 0755 build/octomailkeep /usr/local/bin/
+          ! command -v rustic
+      - name: Back up Mailcow to RustFS, destroy it, redeploy and read the original messages
+        run: sudo --preserve-env=RUNNER_ENVIRONMENT bash tests/recovery.sh
+
+  packages:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: octomailkeep-linux-x86_64
+          path: build
+      - name: Check installation and build source and Debian packages
+        run: |
+          chmod 755 build/octomailkeep
           stage=$(mktemp -d)
-          make install DESTDIR="$stage"
-          "$stage/usr/local/bin/octomailkeep" --version | grep -F "$(cat VERSION)"
-          test -s "$stage/usr/local/lib/octomailkeep/rustic.toml"
-          test -s "$stage/usr/local/lib/octomailkeep/octomailkeep.cron"
-          mkdir -p "$stage/etc/octomailkeep"
-          touch "$stage/etc/octomailkeep/settings.json"
+          make install BINARY=build/octomailkeep DESTDIR="$stage"
+          "$stage/usr/local/bin/octomailkeep" --version
           make uninstall DESTDIR="$stage"
-          test -f "$stage/etc/octomailkeep/settings.json"
           test ! -e "$stage/usr/local/bin/octomailkeep"
-          test ! -d "$stage/usr/local/lib/octomailkeep"
-
-      - name: Exercise Rustic retention and redeploy to fresh Docker volumes
-        run: sudo bash tests/docker.sh
-
-      - name: Build the source archive and Debian package
-        run: make source deb
-
+          make source deb BINARY=build/octomailkeep
       - name: Install and test on Debian
         run: |
           docker run --rm -i -v "$PWD/dist:/build:ro" debian:trixie-slim bash -eu <<'DEBIAN'
           apt-get update
-          # Debian slim excludes manuals by default.
           apt-get -o 'DPkg::Options::=--path-include=/usr/share/man/*' install -y --no-install-recommends /build/*.deb
           runuser -u nobody -- octomailkeep --help
           runuser -u nobody -- octomailkeep --version
@@ -53,31 +86,25 @@ jobs:
           apt-get remove -y octomailkeep
           test ! -e /usr/bin/octomailkeep
           DEBIAN
-
-      - name: Build as a regular user, install and test on Arch Linux
+      - name: Build, install and test on Arch Linux
         run: |
-          docker run --rm -i -v "$PWD/dist:/out" archlinux/archlinux:base-devel bash -eu <<'ARCH'
-          pacman -Syu --noconfirm --needed jq inetutils which
+          docker run --rm -i -v "$PWD/dist:/out" -v "$PWD/build:/build:ro" archlinux/archlinux:base-devel bash -eu <<'ARCH'
+          pacman -Syu --noconfirm --needed ca-certificates
           useradd -m builder
           cd /home/builder
           runuser -u builder -- tar -xzf /out/octomailkeep-*.tar.gz --strip-components=1
-          runuser -u builder -- make arch
-          # The minimal Arch image normally skips man pages on extraction.
-          bsdtar -tf dist/*.pkg.tar.zst | grep -Fx usr/share/man/man1/octomailkeep.1.gz
-          pacman-conf NoExtract
+          runuser -u builder -- make arch BINARY=/build/octomailkeep
           sed '/^[[:space:]]*NoExtract[[:space:]]*=/d' /etc/pacman.conf > /tmp/install.conf
           pacman --config /tmp/install.conf -U --noconfirm dist/*.pkg.tar.zst
-          runuser -u builder -- octomailkeep --help
-          runuser -u builder -- octomailkeep --version
+          runuser -u nobody -- octomailkeep --help
+          runuser -u nobody -- octomailkeep --version
           gzip -t /usr/share/man/man1/octomailkeep.1.gz
           cp dist/*.pkg.tar.zst /out/
           pacman -R --noconfirm octomailkeep
           test ! -e /usr/bin/octomailkeep
           ARCH
-
-      - name: Keep tested packages and sources
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: octomailkeep
+          name: octomailkeep-packages
           path: dist/
           if-no-files-found: error

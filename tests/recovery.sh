@@ -31,5 +31,28 @@ trap 'if [[ -f $active/docker-compose.yml ]]; then (cd "$active" && docker compo
 bash tests/mailcow.sh create "$original"
 bash tests/mailcow.sh start "$original"
 bash tests/mailbox.sh seed
+# Give S3 keys only to the interactive wizard. Normal commands must use the encrypted store.
+wizard() (
+    export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+    expect tests/wizard.exp "$1" "$original" "$lab/recovery-key"
+)
+export -n AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY MAIL_API_KEY
+wizard setup
+octomailkeep init
+octomailkeep backup
+octomailkeep verify
+snapshot=$(awk '{print $2}' /var/lib/octomailkeep/last-snapshot)
+[[ $snapshot =~ ^[0-9a-f]{64}$ ]]
+octomailkeep snapshots | grep -F "$snapshot"
+
+# Prove no mail, project files or local backup state can supply the second login.
 bash tests/mailcow.sh destroy "$original"
-rm -rf -- "$original"
+rm -rf -- "$original" /etc/octomailkeep /var/lib/octomailkeep
+[[ ! -e $original && ! -e /etc/octomailkeep && ! -e /var/lib/octomailkeep ]]
+echo 'Original checkout, volumes, credentials and local staging removed.'
+active=$lab/recovered/project
+wizard recover
+octomailkeep redeploy "$snapshot" "$lab/recovered"
+bash tests/mailcow.sh start "$active"
+bash tests/mailbox.sh verify
+echo 'Mailcow restored from RustFS. All three messages matched over IMAPS.'
