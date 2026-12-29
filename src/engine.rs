@@ -101,7 +101,7 @@ impl<'a> Engine<'a> {
         let mut snapshots = self.open()?.get_matching_snapshots(|s| self.owns(s))?;
         snapshots.sort_unstable();
         for snap in snapshots {
-            let state = if complete(&snap) {
+            let state = if complete(&snap) && snapshot_roots(&snap, self.docker).is_ok() {
                 "complete"
             } else {
                 "incomplete"
@@ -239,12 +239,10 @@ impl<'a> Engine<'a> {
 
     pub fn resolve(&self, id: &str) -> Result<(String, Vec<PathBuf>)> {
         let snap = self.snapshot(&self.open()?, id)?;
-        let roots = snapshot_roots(&snap, self.docker)?;
-        let paths = if roots.is_empty() {
-            snap.paths.iter().map(PathBuf::from).collect()
-        } else {
-            roots.into_iter().map(|r| r.path).collect()
-        };
+        let paths = snapshot_roots(&snap, self.docker)?
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
         Ok((snap.id.to_hex().to_string(), paths))
     }
 
@@ -286,15 +284,12 @@ fn complete(snap: &SnapshotFile) -> bool {
 
 fn snapshot_roots(snap: &SnapshotFile, docker: bool) -> Result<Vec<SourceRoot>> {
     let mut actual: Vec<_> = snap.paths.iter().map(Path::new).collect();
-    let Some(description) = &snap.description else {
-        // Version 0.1.0 used a single virtual /source mount in Docker mode.
-        ensure!(
-            !docker || actual == [Path::new("/source")],
-            "Missing Mailcow source map"
-        );
-        return Ok(Vec::new());
-    };
-    let roots: Vec<SourceRoot> = serde_json::from_str(description)?;
+    let description = snap
+        .description
+        .as_deref()
+        .context("Missing backup source map")?;
+    let roots: Vec<SourceRoot> =
+        serde_json::from_str(description).context("Invalid backup source map")?;
     let mut recorded: Vec<_> = roots.iter().map(|r| r.path.as_path()).collect();
     recorded.sort();
     actual.sort();
@@ -365,17 +360,24 @@ mod tests {
 
         let repo = engine.open()?;
         let original = engine.snapshot(&repo, &id)?;
-        let mut older = original.clone();
+        // A previous host used a different volume path. Backdate a genuine snapshot
+        // so the seven-day policy must also cover a change of host layout.
+        let mut previous = paths.clone();
+        previous[1] = base.join("previous-mail");
+        fs::rename(&paths[1], &previous[1])?;
+        let mut older = engine.snapshot(&repo, &engine.backup(&previous)?)?;
+        repo.delete_snapshots(&[older.id])?;
         older.time = original.time.clone() - Span::new().days(8);
-        older.paths = "/source".parse()?;
-        older.description = None;
-        assert!(snapshot_roots(&older, true)?.is_empty());
         let mut foreign = older.clone();
         foreign.hostname = "unrelated".into();
         let mut recent = older.clone();
         recent.time = original.time.clone() - Span::new().days(6);
         repo.save_snapshots(vec![older, recent, foreign])?;
-        assert_eq!(engine.retention_plan(&repo)?.into_forget_ids().len(), 1);
+        let expired = engine.retention_plan(&repo)?.into_forget_ids();
+        assert_eq!(expired.len(), 1);
+        let candidate = engine.snapshot(&repo, expired[0].to_hex().as_str())?;
+        assert_eq!(candidate.time, original.time.clone() - Span::new().days(8));
+        assert_eq!(snapshot_roots(&candidate, true)?[1].path, previous[1]);
         engine.maintain()?;
         assert_eq!(repo.get_all_snapshots()?.len(), 3);
         engine.check(true)?;
@@ -383,6 +385,9 @@ mod tests {
         let mut broken = original;
         broken.paths = "/project,/mail,/other".parse()?;
         assert!(snapshot_roots(&broken, true).is_err());
+        broken.description = None;
+        assert!(snapshot_roots(&broken, true).is_err());
+        assert!(snapshot_roots(&broken, false).is_err());
         broken.summary.as_mut().unwrap().error_count = 1;
         assert!(!complete(&broken));
         Ok(())

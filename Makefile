@@ -30,7 +30,7 @@ test:
 lint:
 	cargo fmt --check
 	cargo clippy --locked --all-targets -- -D warnings
-	shellcheck tests/*.sh
+	shellcheck tests/*.sh scripts/*.sh
 
 # The example cron entry is documentation. Scheduling is opt-in.
 install: build
@@ -49,7 +49,7 @@ source:
 	tar --owner=0 --group=0 --sort=name --transform='s,^,$(APP)-$(VERSION)/,' \
 		-czf "$(DIST)/$(APP)-$(VERSION).tar.gz" \
 		LICENSE README.md Makefile Cargo.toml Cargo.lock src config/$(APP).cron \
-		man/$(APP).1 tests packaging/arch/PKGBUILD packaging/debian/control \
+		man/$(APP).1 tests scripts packaging/arch/PKGBUILD packaging/debian/control \
 		.gitignore .github/workflows
 
 deb: build

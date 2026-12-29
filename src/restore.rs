@@ -199,15 +199,10 @@ pub fn run(
         );
         return Ok(());
     }
-    let [project_src, mail_src, exports_src] = if paths == [Path::new("/source")] {
-        // Backward compatibility with 0.1.0 snapshots.
-        ["/source/project", "/source/mail", "/source/exports"].map(PathBuf::from)
-    } else {
-        paths
-            .try_into()
-            .ok()
-            .context("Invalid Mailcow source map")?
-    };
+    let [project_src, mail_src, exports_src]: [PathBuf; 3] = paths
+        .try_into()
+        .ok()
+        .context("Invalid Mailcow source map")?;
     let project = dest.join("project");
     let exports = dest.join("exports");
     engine.restore(&id, Some(&project_src), &project)?;

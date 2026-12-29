@@ -212,7 +212,7 @@ fn host_credential(encrypt: bool, input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 fn decode(bytes: &[u8]) -> Result<Credentials> {
-    // Old plaintext bundles and new ones both begin with JSON. Encrypted ones are base64.
+    // Explicit file storage uses JSON. Encrypted credentials are base64.
     let decrypted;
     let json = if bytes.starts_with(b"{") {
         bytes

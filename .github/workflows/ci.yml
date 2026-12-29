@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish or resume the version at the tip of main
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,10 +28,12 @@ jobs:
       - name: Build and test the standalone CLI
         run: |
           cargo fmt --check
-          shellcheck tests/*.sh
+          shellcheck tests/*.sh scripts/*.sh
           cargo build --locked --release
           cargo test --locked --release
           target/release/octomailkeep --version | grep -F "$(make version)"
+      - name: Verify the crates.io package without publishing
+        run: cargo publish --locked --dry-run
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: octomailkeep-linux-x86_64
@@ -103,8 +110,154 @@ jobs:
           pacman -R --noconfirm octomailkeep
           test ! -e /usr/bin/octomailkeep
           ARCH
+      - name: Assemble release assets
+        run: |
+          install -m755 build/octomailkeep dist/octomailkeep-linux-x86_64
+          install -m755 scripts/configure-apt.sh dist/
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          sha256sum --check SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: octomailkeep-packages
           path: dist/
           if-no-files-found: error
+
+  release:
+    needs: [build, recovery, packages]
+    if: >-
+      github.repository == 'octoleo/octomailkeep' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Select a new version or an explicit retry
+        id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          version=$(make version)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ $GITHUB_EVENT_NAME == push ]] && git cat-file -e "$BEFORE:Cargo.toml" 2>/dev/null; then
+            previous=$(git show "$BEFORE:Cargo.toml" | sed -n 's/^version = "\([^"]*\)"/\1/p')
+            if [[ $previous == "$version" ]]; then exit 0; fi
+          fi
+          if git show-ref --verify --quiet "refs/tags/v$version"; then
+            test "$(git rev-parse "refs/tags/v$version^{commit}")" = "$GITHUB_SHA"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: steps.plan.outputs.version != ''
+        with:
+          name: octomailkeep-packages
+          path: dist
+      - name: Publish and verify GitHub release
+        if: steps.plan.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          if ! gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" \
+              --title "OctoMailKeep $VERSION" --generate-notes \
+              --notes "Encrypted backups and recovery for Mailcow and native mail stores with embedded Rustic. See the [installation and recovery guide](https://github.com/$GITHUB_REPOSITORY/blob/v$VERSION/README.md)."
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha)" = "$GITHUB_SHA"
+          gh release download "v$VERSION" --dir published
+          (cd published && sha256sum --check SHA256SUMS)
+
+  crates:
+    needs: release
+    if: needs.release.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: crates-io
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      API: https://crates.io/api/v1/crates/octomailkeep
+      AGENT: octomailkeep-release (https://github.com/octoleo/octomailkeep)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check whether the version already exists
+        id: check
+        run: |
+          status=$(curl -sSL --retry 3 -A "$AGENT" -o "$RUNNER_TEMP/version" -w '%{http_code}' "$API/$VERSION")
+          case "$status" in
+            200) echo 'published=true' >> "$GITHUB_OUTPUT" ;;
+            404) echo 'published=false' >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Registry returned HTTP $status"; exit 1 ;;
+          esac
+      # The build job already compiled the packaged source without credentials.
+      - name: Publish the verified crate
+        if: steps.check.outputs.published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          : "${CARGO_REGISTRY_TOKEN:?Set CARGO_REGISTRY_TOKEN with permission to publish the crate}"
+          cargo publish --locked --no-verify
+      - name: Verify the public checksum and source commit
+        run: |
+          cd "$RUNNER_TEMP"
+          fetch=(curl -fsSL --retry 6 --retry-all-errors --max-time 60 -A "$AGENT")
+          "${fetch[@]}" "$API/$VERSION" -o version.json
+          hash=$(jq -er --arg v "$VERSION" '.version | select(.num == $v and .yanked == false) | .checksum' version.json)
+          "${fetch[@]}" "$API/$VERSION/download" -o octomailkeep.crate
+          echo "$hash  octomailkeep.crate" | sha256sum --check
+          tar -xOf octomailkeep.crate "octomailkeep-$VERSION/.cargo_vcs_info.json" | jq -e --arg sha "$GITHUB_SHA" '.git.sha1 == $sha'
+          tar -xOf octomailkeep.crate "octomailkeep-$VERSION/Cargo.toml.orig" | cmp - "$GITHUB_WORKSPACE/Cargo.toml"
+
+  linux:
+    needs: release
+    if: needs.release.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: vdm-packages
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [debian, arch]
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Download verified release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v$VERSION" --dir assets
+          (cd assets && sha256sum --check SHA256SUMS)
+      - name: Publish and verify the signed package
+        env:
+          VDM_PACKAGES_USER: ${{ vars.VDM_PACKAGES_USER }}
+          VDM_PACKAGES_TOKEN: ${{ secrets.VDM_PACKAGES_TOKEN }}
+        run: bash scripts/publish-vdm.sh "${{ matrix.format }}" "$VERSION" assets
+      - name: Install from the public APT index
+        if: matrix.format == 'debian'
+        run: |
+          for image in ubuntu:24.04 ubuntu:26.04 debian:trixie-slim; do
+            docker run --rm -i -v "$PWD:/repo:ro" -e VERSION -e VDM_PACKAGES_URL "$image" bash -eu <<'APT'
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          bash /repo/scripts/configure-apt.sh
+          apt-get update -o APT::Update::Error-Mode=any
+          apt-get download "octomailkeep=$VERSION-1"
+          cmp octomailkeep_*.deb "/repo/assets/octomailkeep_${VERSION}-1_amd64.deb"
+          apt-get install -y --no-install-recommends "octomailkeep=$VERSION-1"
+          test "$(octomailkeep --version)" = "octomailkeep $VERSION"
+          APT
+          done

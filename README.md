@@ -6,13 +6,38 @@ Back up Mailcow to RustFS, AWS S3 or another S3-compatible bucket. OctoMailKeep 
 
 ## Install
 
-Download the executable or package from a successful [CI run](https://github.com/octoleo/octomailkeep/actions/workflows/ci.yml) and unpack the artifact. Pick one installation method.
+Choose one installation method. Prebuilt packages target x86-64 Linux.
 
-| Linux host | Command |
+### Debian 13 and Ubuntu 24.04 or 26.04
+
+Use the signed OctoLeo APT repository. The [setup script](https://github.com/octoleo/octomailkeep/blob/main/scripts/configure-apt.sh) checks the signing key and scopes new subscriptions to amd64. Review the downloaded script before running it as root.
+
+```sh
+sudo apt update
+sudo apt install ca-certificates curl gnupg
+curl -fSL https://github.com/octoleo/octomailkeep/releases/latest/download/configure-apt.sh -o configure-apt.sh
+sudo bash configure-apt.sh
+sudo apt update
+sudo apt install octomailkeep
+```
+
+### Cargo and direct downloads
+
+With Rust 1.95 or newer, a C toolchain and CMake, install from [crates.io](https://crates.io/crates/octomailkeep). Copy the executable to a system path for root and cron.
+
+```sh
+cargo install --locked octomailkeep
+sudo install -m 0755 "${CARGO_HOME:-$HOME/.cargo}/bin/octomailkeep" /usr/local/bin/octomailkeep
+```
+
+Alternatively, download a package and `SHA256SUMS` from [GitHub Releases](https://github.com/octoleo/octomailkeep/releases). In a clean download directory run `sha256sum --check --ignore-missing SHA256SUMS` and confirm that your file reports `OK`.
+
+| Linux host | Command for 0.2.0 |
 |---|---|
-| Debian or Ubuntu, x86-64 | `sudo apt install ./octomailkeep_0.2.0-1_amd64.deb` |
-| Arch Linux, x86-64 | `sudo pacman -U ./octomailkeep-0.2.0-1-x86_64.pkg.tar.zst` |
-| Compatible x86-64 glibc system | `sudo install -m 0755 octomailkeep /usr/local/bin/octomailkeep` |
+| Debian or Ubuntu | `sudo apt install ./octomailkeep_0.2.0-1_amd64.deb` |
+| Arch Linux | `sudo pacman -U ./octomailkeep-0.2.0-1-x86_64.pkg.tar.zst` |
+| Arch Linux with the signed OctoLeo repository enabled | `sudo pacman -Syu octoleo/octomailkeep` |
+| Compatible x86-64 glibc system | `sudo install -m 0755 octomailkeep-linux-x86_64 /usr/local/bin/octomailkeep` |
 
 Packages include `man octomailkeep`. The standalone binary includes `octomailkeep --help`. Use `systemd-creds` for local credential protection and install cron or cronie if you want scheduled runs. Installation does not enable backups.
 
@@ -112,6 +137,12 @@ sudo make install BINARY=target/release/octomailkeep
 
 Use `make deb` or `make arch` for local packages. Arch builds run as a regular user with base-devel. `make test` runs Rust tests. `make lint` uses rustfmt, Clippy and ShellCheck.
 
-The [recovery job](.github/workflows/ci.yml) runs on a disposable GitHub-hosted runner. It launches real Mailcow and RustFS, creates a mailbox through the API and appends three messages over IMAPS. It backs up and verifies the repository, removes the original stack, volumes, checkout and local OctoMailKeep state, then restores through the recovery wizard. It starts the restored Mailcow stack and compares all three messages byte for byte using the original mailbox login. The job exercises local storage and IMAP retrieval. It does not send mail externally.
+The [recovery job](https://github.com/octoleo/octomailkeep/actions/workflows/ci.yml) runs on a disposable GitHub-hosted runner. It launches real Mailcow and RustFS, creates a mailbox through the API and appends three messages over IMAPS. It backs up and verifies the repository, removes the original stack, volumes, checkout and local OctoMailKeep state, then restores through the recovery wizard. It starts the restored Mailcow stack and compares all three messages byte for byte using the original mailbox login. The job exercises local storage and IMAP retrieval. It does not send mail externally.
+
+## Publishing
+
+A version change in `Cargo.toml` merged to `main` triggers a release after the tests pass. Commit the updated `Cargo.lock` with the version change. CI uploads the tested Linux binary, packages, source, APT setup script and SHA-256 checksums to GitHub Releases. Separate jobs publish to crates.io and the OctoLeo Debian and Arch repositories.
+
+Set the `CARGO_REGISTRY_TOKEN` secret for `crates-io` and the `VDM_PACKAGES_USER` variable and `VDM_PACKAGES_TOKEN` secret for `vdm-packages`. The first crate publication requires permission to create a crate. To resume an interrupted release, rerun failed jobs on the original commit. For a fresh run on that same commit, dispatch CI on `main` with `publish` selected. Existing version tags must match the commit.
 
 Licensed under Apache-2.0.

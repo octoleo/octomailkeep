@@ -6,6 +6,10 @@ rust-version = "1.95"
 license = "Apache-2.0"
 description = "Encrypted S3 backups and recovery for Mailcow and native mail stores"
 repository = "https://github.com/octoleo/octomailkeep"
+readme = "README.md"
+keywords = ["mailcow", "backup", "s3", "restore", "rustic"]
+categories = ["command-line-utilities", "filesystem"]
+include = ["src/**/*.rs", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "man/octomailkeep.1", "config/octomailkeep.cron"]
 
 [dependencies]
 anyhow = "1"
