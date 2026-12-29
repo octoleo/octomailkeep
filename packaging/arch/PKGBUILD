@@ -1,0 +1,21 @@
+# In-tree build. Run make arch from the top of an unpacked OctoMailKeep source tree.
+pkgname=octomailkeep
+pkgver=$(<"$startdir/../../VERSION")
+pkgrel=1
+pkgdesc='Back up Mailcow to S3-compatible storage with Rustic'
+arch=('any')
+url='https://github.com/octoleo/octomailkeep'
+license=('Apache-2.0')
+depends=('bash>=5' 'jq' 'openssl' 'coreutils' 'util-linux' 'tar' 'zstd' 'grep'
+         'sed' 'gzip' 'inetutils' 'findutils' 'diffutils' 'gawk' 'which')
+optdepends=('docker-compose: access the Mailcow stack'
+            'rustic>=0.12.1: use the native Rustic executable'
+            'systemd: protect credentials with systemd-creds'
+            'cronie: schedule backups')
+options=('!debug' '!strip')
+
+package() {
+    make -C "$startdir/../.." install PREFIX=/usr DESTDIR="$pkgdir"
+    install -d "$pkgdir/usr/share/licenses/$pkgname"
+    mv "$pkgdir/usr/share/doc/$pkgname/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/"
+}

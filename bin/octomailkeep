@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set +ax
+set -euo pipefail
+umask 077
+ulimit -c 0
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+exe=$(realpath "$0")
+base=$(dirname "$(dirname "$exe")")
+lib=$base/lib/octomailkeep
+templates=$lib
+if [[ ! -d $lib ]]; then lib=$base/lib; templates=$base/config; fi
+
+usage() {
+    cat <<'HELP'
+OctoMailKeep — encrypted mail backups with Rustic
+Usage: octomailkeep COMMAND [OPTIONS]
+
+  setup | wizard     Configure a new repository and confirm the recovery key
+  recover            Connect a fresh server to an existing repository
+  init               Initialize a new repository once
+  sources            Select or change local backup paths
+  rotate-keys        Test and replace the S3 access key pair
+  enable | disable   Install or remove the daily cron job
+  status             Show settings, schedule and last completed run
+  schedule HH:MM     Set the daily time in the server's time zone
+  retention PERIOD   Change the rolling window (e.g. 168h, 7d, 1mo, 1y)
+  plan               Preview which snapshots the policy would forget
+  backup             Export, snapshot, verify, expire and prune now
+  snapshots          List available restore points
+  check | verify     Check metadata or read all referenced data
+  restore ID DEST    Retrieve files under a new absolute directory
+  redeploy ID DEST   Prepare a replacement server without starting services
+
+ID accepts 'latest' or a snapshot ID. setup, recover and rotate-keys accept
+--file-secrets to explicitly opt into root-only plaintext credential storage.
+See man octomailkeep for recovery instructions.
+HELP
+}
+die() { echo "OctoMailKeep: $*" >&2; exit 1; }
+
+action=${1:-help}
+case $action in
+    help|--help|-h) usage; exit 0 ;;
+    --version|version|-V) cat "$lib/VERSION" 2>/dev/null || cat "$base/VERSION"; exit 0 ;;
+esac
+shift
+(( EUID == 0 )) || die 'Run as root.'
+etc=/etc/octomailkeep
+state=/var/lib/octomailkeep
+job=/etc/cron.d/octomailkeep
+config=$etc/settings.json
+# shellcheck disable=SC2034
+work=$state/work
+# shellcheck source=/dev/null
+source "$lib/config.sh"
+# shellcheck source=/dev/null
+source "$lib/engine.sh"
+# shellcheck source=/dev/null
+source "$lib/secrets.sh"
+# shellcheck source=/dev/null
+source "$lib/sources.sh"
+# shellcheck source=/dev/null
+source "$lib/restore.sh"
+
+install -d -m 0700 "$etc" "$state"
+exec 9>"$state/lock" 3>&2
+flock -n 9 || die 'Another OctoMailKeep command is running.'
+file_secrets=false
+if [[ ${1:-} == --file-secrets ]]; then
+    case $action in setup|wizard|recover|rotate-keys) ;; *) die 'Unexpected --file-secrets.' ;; esac
+    echo 'Warning: storing credentials without encryption, root only.' >&2
+# shellcheck disable=SC2034
+    file_secrets=true
+    shift
+fi
+case $action in
+    schedule|retention) [[ $# == 1 ]] || die 'One setting required.' ;;
+    restore|redeploy) [[ $# == 2 ]] || die 'Provide snapshot and new absolute directory.' ;;
+    *) [[ $# == 0 ]] || die 'Unexpected arguments.' ;;
+esac
+
+finish() {
+    local result=$?
+    rm -rf -- "${runtime:?}"
+    if (( result != 0 )) && [[ $action == cron ]]; then
+        echo "OctoMailKeep failed (exit $result). Inspect $state/last.log." >&3
+        logger -p user.err -t octomailkeep "Backup failed (exit $result)" || :
+    fi
+}
+# The temporary decrypted profile must live on memory-backed storage.
+memory=/run
+if [[ $(stat -f -c %T "$memory") != tmpfs ]]; then memory=/dev/shm; fi
+[[ $(stat -f -c %T "$memory") == tmpfs ]] || die 'Need tmpfs at /run or /dev/shm.'
+runtime=$(mktemp -d "$memory/octomailkeep.XXXXXXXX")
+trap finish EXIT
+trap 'exit 1' INT TERM HUP
+# shellcheck disable=SC2034
+profile=$runtime/profile.toml
+if [[ $action == cron ]]; then exec >"$state/last.log" 2>&1; fi
+
+install_schedule() {
+    local hour minute
+    hour=$((10#${clock%:*}))
+    minute=$((10#${clock#*:}))
+    [[ -d /etc/cron.d && $exe =~ ^/[[:alnum:]_./-]+$ ]] || die 'Install cron and use a standard binary path.'
+    sed "s|^0 2 .*|$minute $hour * * * root $exe cron|" "$templates/octomailkeep.cron" > "$runtime/cron"
+    install -m 0644 "$runtime/cron" "$job"
+    echo "Enabled at $clock server time. Ensure cron or crond is running."
+}
+case $action in
+    setup|wizard) wizard setup; exit ;;
+    recover) wizard recover; exit ;;
+    disable) rm -f -- "$job"; echo Disabled; exit ;;
+esac
+load_config
+case $action in
+    status)
+        if [[ -f $job ]]; then echo "Enabled: $clock"; else echo Disabled; fi
+        jq '{mode,instance,endpoint,region,bucket,virtual_host,retention,project,mail_dir,keys_dir,exporter}' "$config"
+        if [[ -r $state/last-snapshot ]]; then echo "Last verified snapshot: $(cat "$state/last-snapshot")"; fi
+        if [[ -r $state/last-success ]]; then echo "Last completed job: $(cat "$state/last-success")"; fi
+        exit ;;
+    sources) set_sources; exit ;;
+    schedule|retention)
+        if [[ $action == schedule ]]; then
+            [[ $1 =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die 'Expected HH:MM.'
+            field="time"
+        else
+            valid_duration "$1" || die 'Use 7d, 1mo, 1y or a positive duration in h/d/mo/y.'
+            field=retention
+        fi
+        jq --arg k "$field" --arg v "$1" '.[$k] = $v' "$config" >"$config.new"
+        mv -f "$config.new" "$config"
+        if [[ $field == time && -f $job ]]; then clock=$1; install_schedule; fi
+        echo "Saved $field = $1"
+        exit ;;
+    rotate-keys|init|enable|snapshots|plan|check|verify|backup|cron|restore|redeploy) ;;
+    *) die 'Unknown command. Run octomailkeep --help.' ;;
+esac
+check_engine
+if [[ $action == rotate-keys ]]; then rotate_keys; exit; fi
+load_secrets | write_profile
+case $action in
+    init|snapshots|check) rustic "$action" ;;
+    verify) rustic check --read-data ;;
+    plan) rustic --dry-run forget ;;
+    enable) check_paths; check_sources; rustic snapshots --json >/dev/null; install_schedule ;;
+    backup|cron) perform_backup ;;
+    restore) restore_snapshot "$@" ;;
+    redeploy) redeploy_snapshot "$@" ;;
+esac

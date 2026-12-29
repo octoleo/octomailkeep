@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check Bash and run tests
+        run: |
+          make lint
+          make test
+
+      - name: Verify a local prefix and safe uninstall
+        run: |
+          stage=$(mktemp -d)
+          make install DESTDIR="$stage"
+          "$stage/usr/local/bin/octomailkeep" --version | grep -F "$(cat VERSION)"
+          test -s "$stage/usr/local/lib/octomailkeep/rustic.toml"
+          test -s "$stage/usr/local/lib/octomailkeep/octomailkeep.cron"
+          mkdir -p "$stage/etc/octomailkeep"
+          touch "$stage/etc/octomailkeep/settings.json"
+          make uninstall DESTDIR="$stage"
+          test -f "$stage/etc/octomailkeep/settings.json"
+          test ! -e "$stage/usr/local/bin/octomailkeep"
+          test ! -d "$stage/usr/local/lib/octomailkeep"
+
+      - name: Exercise Rustic retention and redeploy to fresh Docker volumes
+        run: sudo bash tests/docker.sh
+
+      - name: Build the source archive and Debian package
+        run: make source deb
+
+      - name: Install and test on Debian
+        run: |
+          docker run --rm -i -v "$PWD/dist:/build:ro" debian:trixie-slim bash -eu <<'DEBIAN'
+          apt-get update
+          # Debian slim excludes manuals by default.
+          apt-get -o 'DPkg::Options::=--path-include=/usr/share/man/*' install -y --no-install-recommends /build/*.deb
+          runuser -u nobody -- octomailkeep --help
+          runuser -u nobody -- octomailkeep --version
+          gzip -t /usr/share/man/man1/octomailkeep.1.gz
+          apt-get remove -y octomailkeep
+          test ! -e /usr/bin/octomailkeep
+          DEBIAN
+
+      - name: Build as a regular user, install and test on Arch Linux
+        run: |
+          docker run --rm -i -v "$PWD/dist:/out" archlinux/archlinux:base-devel bash -eu <<'ARCH'
+          pacman -Syu --noconfirm --needed jq inetutils which
+          useradd -m builder
+          cd /home/builder
+          runuser -u builder -- tar -xzf /out/octomailkeep-*.tar.gz --strip-components=1
+          runuser -u builder -- make arch
+          pacman -U --noconfirm dist/*.pkg.tar.zst
+          runuser -u builder -- octomailkeep --help
+          runuser -u builder -- octomailkeep --version
+          gzip -t /usr/share/man/man1/octomailkeep.1.gz
+          cp dist/*.pkg.tar.zst /out/
+          pacman -R --noconfirm octomailkeep
+          test ! -e /usr/bin/octomailkeep
+          ARCH
+
+      - name: Keep tested packages and sources
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: octomailkeep
+          path: dist/
+          if-no-files-found: error

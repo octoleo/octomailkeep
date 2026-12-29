@@ -1,0 +1,10 @@
+# OctoMailKeep builds a private, temporary profile from these public defaults.
+# The wizard supplies the repository options, identity and retention policy.
+[global]
+no-progress = true
+
+[backup]
+label = "octomailkeep"
+git-ignore = false
+one-file-system = false
+skip-if-unchanged = false

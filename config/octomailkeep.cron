@@ -1,0 +1,5 @@
+# Installed in /etc/cron.d/octomailkeep. Times use the server's local clock.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+MAILTO=root
+0 2 * * * root octomailkeep cron
