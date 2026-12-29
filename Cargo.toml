@@ -1,0 +1,36 @@
+[package]
+name = "octomailkeep"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Encrypted S3 backups and recovery for Mailcow and native mail stores"
+repository = "https://github.com/octoleo/octomailkeep"
+readme = "README.md"
+keywords = ["mailcow", "backup", "s3", "restore", "rustic"]
+categories = ["command-line-utilities", "filesystem"]
+include = ["src/**/*.rs", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "man/octomailkeep.1", "config/octomailkeep.cron"]
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
+hex = "0.4"
+libc = "0.2"
+rpassword = "7"
+rustic_backend = { version = "=0.9.0", default-features = false, features = ["opendal", "tls-rustls"] }
+rustic_core = "=0.15.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = "0.4"
+tempfile = "3"
+url = "2"
+zeroize = { version = "1", features = ["derive"] }
+zstd = "0.13"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true

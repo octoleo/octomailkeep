@@ -1,21 +1,22 @@
-# In-tree build. Run make arch from the top of an unpacked OctoMailKeep source tree.
+# In-tree build. Invoke make arch from the top of the source tree.
 pkgname=octomailkeep
-pkgver=$(<"$startdir/../../VERSION")
+pkgver=$(make -s --no-print-directory -C "$startdir/../.." version)
 pkgrel=1
-pkgdesc='Back up Mailcow to S3-compatible storage with Rustic'
-arch=('any')
+pkgdesc='Encrypted backup and recovery for Mailcow and native mail stores'
+arch=('x86_64' 'aarch64')
 url='https://github.com/octoleo/octomailkeep'
 license=('Apache-2.0')
-depends=('bash>=5' 'jq' 'openssl' 'coreutils' 'util-linux' 'tar' 'zstd' 'grep'
-         'sed' 'gzip' 'inetutils' 'findutils' 'diffutils' 'gawk' 'which')
-optdepends=('docker-compose: access the Mailcow stack'
-            'rustic>=0.12.1: use the native Rustic executable'
+depends=('glibc' 'libgcc' 'ca-certificates')
+optdepends=('docker-compose: access a local Mailcow stack'
+            'which: run the Mailcow backup helper'
+            'tar: restore Mailcow exports'
+            'zstd: decompress Mailcow exports'
             'systemd: protect credentials with systemd-creds'
             'cronie: schedule backups')
 options=('!debug' '!strip')
 
 package() {
-    make -C "$startdir/../.." install PREFIX=/usr DESTDIR="$pkgdir"
+    make -C "$startdir/../.." install PREFIX=/usr DESTDIR="$pkgdir" BINARY="${OCTOMAILKEEP_BINARY:?Run make arch}"
     install -d "$pkgdir/usr/share/licenses/$pkgname"
     mv "$pkgdir/usr/share/doc/$pkgname/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/"
 }

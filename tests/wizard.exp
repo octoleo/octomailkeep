@@ -1,0 +1,66 @@
+#!/usr/bin/expect -f
+# Disposable CI only. Never write the terminal transcript or key to the job log.
+log_user 0
+set timeout 90
+lassign $argv action project keyfile
+if {$argc != 3 || $action ni {setup recover} || [file pathtype $project] != "absolute"} {
+    puts stderr "Usage: wizard.exp setup|recover ABSOLUTE_MAILCOW_CHECKOUT RECOVERY_FILE"
+    exit 2
+}
+
+proc answer {prompt value} {
+    expect -exact $prompt {} timeout {error "prompt timeout"} eof {error "wizard exited"}
+    send -- "$value\r"
+}
+
+set step "start"
+if {[catch {
+    set access $env(AWS_ACCESS_KEY_ID)
+    set secret $env(AWS_SECRET_ACCESS_KEY)
+    unset env(AWS_ACCESS_KEY_ID) env(AWS_SECRET_ACCESS_KEY)
+    spawn -noecho octomailkeep $action
+    set step "repository settings"
+    answer {docker]: } ""
+    answer {mailcow]: } ""
+    answer {or path): } "http://127.0.0.1:19121"
+    answer {isolated network: } PRIVATE
+    answer {mailcow]: } mail-test
+    answer {us-east-1]: } ""
+    answer {y/N]: } ""
+    set step "sources and retention"
+    if {$action eq "setup"} {
+        answer {dockerized]: } $project
+        answer {7d]: } ""
+        answer {02:00]: } ""
+    } else {
+        answer {1y): } 7d
+    }
+    set step "storage credentials"
+    answer {key ID: } $access
+    answer {secret access key: } $secret
+    set step "recovery copy"
+    if {$action eq "setup"} {
+        expect -re {([a-f0-9]{64})\r?\n} {} timeout {error "key timeout"} eof {error "no key"}
+        set out [open $keyfile {WRONLY CREAT EXCL} 0600]
+        puts $out $expect_out(1,string)
+        close $out
+    }
+    set in [open $keyfile r]
+    set pass [gets $in]
+    close $in
+    if {![regexp {^[0-9a-f]{64}$} $pass]} {error "invalid key"}
+    if {$action eq "setup"} {
+        answer {confirm your copy: } $pass
+        answer {this server: } SAVED
+    } else {
+        answer {passphrase: } $pass
+    }
+    set step "credential storage and repository access"
+    expect eof {} timeout {error "wizard timeout"}
+    set result [wait]
+    if {[llength $result] != 4 || [lrange $result 2 3] ne {0 0}} {error "wizard failed"}
+}]} {
+    puts stderr "OctoMailKeep $action failed during $step."
+    exit 1
+}
+puts "OctoMailKeep $action completed."
