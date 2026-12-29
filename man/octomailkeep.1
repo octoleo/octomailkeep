@@ -1,0 +1,132 @@
+.TH OCTOMAILKEEP 1 "December 2026" "OctoMailKeep 0.1.0" "User Commands"
+.SH NAME
+octomailkeep \- back up and restore Mailcow or native mail storage with Rustic
+.SH SYNOPSIS
+.B octomailkeep
+.RB { setup | recover | rotate-keys }
+.RB [ \-\-file\-secrets ]
+.br
+.B octomailkeep
+.RB { init | sources | enable | disable | status | backup | snapshots | plan | check | verify }
+.br
+.B octomailkeep retention
+.I duration
+.br
+.B octomailkeep schedule
+.I HH:MM
+.br
+.B octomailkeep
+.RB { restore | redeploy }
+.I ID NEW_DIRECTORY
+.SH DESCRIPTION
+OctoMailKeep uses Rustic to encrypt and deduplicate mail before upload to
+an S3-compatible repository. Administrative commands run as root on Linux.
+Installation does not start a backup. One configuration and one lock are
+used per server.
+.PP
+Docker mode reads a running local Mailcow Compose project, its mailbox
+volume and five validated exports. Native mode reads absolute paths
+for configuration, mail and keys, plus the files written by an optional
+state exporter. Provide an exporter for databases and other live state.
+A scan of live mail can span changes made during the scan.
+.SH SETUP
+.TP
+.B setup
+Run the terminal wizard. Use a dedicated bucket and a stable repository
+name. Save the displayed connection details, S3 access recovery procedure
+and the generated 256-bit passphrase securely off the server. Paste the
+saved passphrase back and type SAVED. No repository is created yet.
+.B wizard
+is an alias.
+.TP
+.B init
+Initialize a new repository. Never use this for disaster recovery.
+.TP
+.B recover
+On an unconfigured replacement server, supply the original connection
+details, the retention period for future runs, valid S3 keys and the
+saved passphrase. Verify access before saving. Live source paths are
+not required. Scheduling stays disabled.
+.TP
+.B sources
+Set and validate source paths without changing remote credentials.
+An optional native exporter receives the empty export directory as its
+only argument and must create data there and exit successfully.
+.TP
+.B rotate-keys
+Test new S3 credentials for repository read access and update the local
+credential store. The repository passphrase is preserved.
+.TP
+.B \-\-file\-secrets
+Explicitly opt into root-only plaintext storage instead of systemd-creds
+host encryption. This weakens local protection. Never share the store.
+.SH OPERATION
+.TP
+.B enable
+Validate sources and repository access, then install a daily cron job.
+Ensure cron or crond is running and root mail is monitored.
+.TP
+.B disable
+Remove the scheduled job. Active jobs finish normally.
+.TP
+.B status
+Show configuration excluding credentials, schedule and previous successes.
+.TP
+.BI "schedule " HH:MM
+Change the daily time using the server's local clock. Default is 02:00.
+.TP
+.BI "retention " duration
+Set a positive count of hours (h), days (d), months (mo) or years (y).
+Default is 7d. The next successful backup applies this rolling window.
+.TP
+.B plan
+Preview Rustic forget decisions without deleting snapshots.
+.TP
+.B backup
+Run immediately. Verify snapshot metadata and readable source listings
+before cleaning staging, forgetting old snapshots and pruning. Sunday
+runs also check repository metadata. The cron subcommand logs this job.
+.TP
+.B snapshots
+List available snapshots.
+.TP
+.B check
+Check repository metadata.
+.TP
+.B verify
+Read and verify referenced repository data. This can incur transfer fees.
+.SH DISASTER RECOVERY
+.TP
+.BI "restore " "ID NEW_DIRECTORY"
+Stage files in a new private absolute directory. ID is latest or 8 to
+64 hexadecimal digits. An incomplete snapshot is refused. No services start.
+.TP
+.BI "redeploy " "ID NEW_DIRECTORY"
+On an empty Docker host, recover the project and exports and populate six
+new standard Compose volumes. Review settings before starting services.
+On native systems, stage the original paths and exports for manual import.
+Use matching architecture and a trusted repository. Do not start a partial restore.
+.SH FILES
+.TP
+.I /etc/octomailkeep/settings.json
+Non-secret settings. Use the CLI to update them.
+.TP
+.I /etc/octomailkeep/credentials
+Host-bound credential or explicitly selected plaintext store. Mode 0600.
+.TP
+.I /etc/cron.d/octomailkeep
+Managed schedule. Disable it before uninstalling.
+.TP
+.I /var/lib/octomailkeep/
+Private logs, run markers, lock and temporary component archives.
+.SH LIMITATIONS
+Keep repository keys separately. A host-bound credential cannot be
+recovered from the S3 bucket alone. Snapshot expiry follows the latest
+snapshot per group. Physical deletion can lag because of pruning, retention
+on the source system and bucket versioning. Do not expire live packs by age.
+.SH EXIT STATUS
+Zero indicates success. A nonzero status requires attention. A partial
+Rustic backup returns 3 and prevents retention for that run.
+.SH SEE ALSO
+.BR crontab (5),
+.BR systemd-creds (1)
